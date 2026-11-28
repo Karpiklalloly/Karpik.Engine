@@ -32,13 +32,13 @@ public sealed partial class ContentReloadHostTests
             }
             """;
 
-        [Theory]
+        [LuaCaptureTheory]
         [InlineData(false)]
         [InlineData(true)]
         public Task PairedWorkersUseRealConnectionAndActualLuaContentCandidate(bool wrongPairSecret) =>
             RunPairedAsync(wrongPairSecret, systemCount: 1, measure: false);
 
-        [Theory]
+        [LuaCaptureTheory]
         [InlineData(1)]
         [InlineData(16)]
         public Task ModLiveTransition_ReportsPhaseMetrics(int systemCount) =>
@@ -46,7 +46,6 @@ public sealed partial class ContentReloadHostTests
 
         private async Task RunPairedAsync(bool wrongPairSecret, int systemCount, bool measure)
         {
-            if (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows()) return;
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(40));
             var token = deadline.Token;
             using var serverTree = new HostTree(Side.Server);
@@ -113,8 +112,8 @@ public sealed partial class ContentReloadHostTests
                 await Apply(SimulationCodeReloadStatus.Rejected, "patch", "state");
                 Assert.Equal(beforeServer, await server.Sample(token));
                 Assert.Equal(beforeClient, await client.Sample(token));
-                Assert.DoesNotContain("patch-start", server.Trace);
-                Assert.DoesNotContain("patch-start", client.Trace);
+                Assert.Equal(0, server.PatchStarts);
+                Assert.Equal(0, client.PatchStarts);
                 await client.Send("drop-last-client-replica");
                 await client.Until("live:replica-count:1024", token); // Abort kept all prior rows alive.
             }
@@ -187,10 +186,9 @@ public sealed partial class ContentReloadHostTests
             }
         }
 
-        [Fact]
+        [LuaCaptureFact]
         public async Task PairedWireLossWhilePreparedAbortsWithoutClosingWorkerIpc()
         {
-            if (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows()) return;
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var token = deadline.Token;
             using var serverTree = new HostTree(Side.Server);
@@ -225,15 +223,14 @@ public sealed partial class ContentReloadHostTests
             Assert.False(client.Peer.Loss.IsCompleted);
             Assert.Equal(beforeServer, await server.Sample(token));
             Assert.Equal(beforeClient, await client.Sample(token));
-            Assert.DoesNotContain("patch-start", server.Trace);
-            Assert.DoesNotContain("patch-start", client.Trace);
+            Assert.Equal(0, server.PatchStarts);
+            Assert.Equal(0, client.PatchStarts);
         }
 
 #if DEBUG
-        [Fact]
+        [LuaCaptureFact]
         public async Task DedicatedDebugMigratesOnBothConnectionsAndAbortsIfOneArtifactIsDenied()
         {
-            if (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows()) return;
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(40));
             var token = deadline.Token;
             using var serverTree = new HostTree(Side.Server);
@@ -326,6 +323,9 @@ public sealed partial class ContentReloadHostTests
             private readonly Channel<string> _lines = Channel.CreateUnbounded<string>();
             private readonly System.Collections.Concurrent.ConcurrentQueue<string> _trace = new();
             internal string Trace => string.Join(" | ", _trace);
+            // Trace is capped for diagnostics; count lifecycle events independently.
+            private int _patchStarts;
+            internal int PatchStarts => Volatile.Read(ref _patchStarts);
             private readonly Task _read;
             private readonly Task<string> _errors;
             internal Task Connected { get; }
@@ -364,6 +364,7 @@ public sealed partial class ContentReloadHostTests
                     while (await _process.StandardOutput.ReadLineAsync() is { } line)
                         if (line.StartsWith("live:", StringComparison.Ordinal))
                         {
+                            if (line == "live:lua:patch-start") Interlocked.Increment(ref _patchStarts);
                             if (_trace.Count < 64) _trace.Enqueue(line);
                             _lines.Writer.TryWrite(line);
                         }

@@ -5,11 +5,9 @@ using Xunit;
 
 public sealed class LuaSourceCaptureWindowsTests
 {
-    [Fact]
+    [WindowsOnlyFact]
     public void NativeEntryPointAndFrozenImportsAgreeWithoutFoldingIdentity()
     {
-        if (!OperatingSystem.IsWindows()) return;
-
         string root = Directory.CreateTempSubdirectory("karpik-lua-case-").FullName;
         try
         {

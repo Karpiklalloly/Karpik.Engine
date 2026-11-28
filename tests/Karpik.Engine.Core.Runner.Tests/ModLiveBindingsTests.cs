@@ -30,10 +30,9 @@ public sealed class ModLiveBindingsTests
         }
         """;
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task RowsRejectRemovalUntilDeletionIsReleased_ThenReenableDoesNotReviveHandles()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         f.Write("provider", Provider);
         await f.LoadCompositionAsync();
@@ -93,12 +92,11 @@ public sealed class ModLiveBindingsTests
         finally { fresh.Exit(); }
     }
 
-    [Theory]
+    [LuaCaptureTheory]
     [InlineData("opt")]
     [InlineData("exc")]
     public async Task EmptyPoolWithSurvivingQueryIsRejected(string group)
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         f.Write("provider", Provider);
         f.Write("survivor", $$$"""
@@ -115,10 +113,9 @@ public sealed class ModLiveBindingsTests
         f.Preparation.ActiveSystems.Span[1].Update();
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task TrackedHostBindingBlocksRemovalAndCannotLeakRawFieldCapability()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         f.Write("provider", Provider);
         await f.LoadCompositionAsync();
@@ -139,10 +136,9 @@ public sealed class ModLiveBindingsTests
         candidate.RetirePrevious();
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task OnlyChangedDependencyRebuildsFromAcceptedSource_UnchangedVmAndBindingsSurvive()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         f.Disable("provider");
         f.Write("provider", Provider);
@@ -206,12 +202,11 @@ public sealed class ModLiveBindingsTests
         Assert.Equal(1, f.Count("stable:2"));
     }
 
-    [Theory]
+    [LuaCaptureTheory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task DependencyRefreshCannotAddOrRemoveASurvivorsSchema(bool initiallyPresent)
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         f.Disable("provider");
         f.Write("provider", Provider);
@@ -233,10 +228,36 @@ public sealed class ModLiveBindingsTests
         Assert.Equal(0, f.Count("consumer:reload"));
     }
 
-    [Fact]
+    [LuaCaptureFact]
+    public async Task LiveSelectionRejectsSurvivingSchemaChangeEvenWithValidMigration()
+    {
+        using var f = new Fixture();
+        f.Disable("provider");
+        f.Write("provider", "return {}");
+        f.Write("consumer", """
+            if has_dependency('provider') then
+                return { components = { Local = { version = 2, fields = { Value = 'i64' },
+                    migrate = { from = 1, fields = { Value = { from = 'Value', convert = 'i32_to_i64' } } }
+                } } }
+            end
+            return { components = { Local = { version = 1, fields = { Value = 'i32' } } } }
+            """, """{"id":"consumer","dependencies":{"shared":[{"id":"provider","optional":true}]}}""");
+        await f.LoadCompositionAsync();
+        f.Start();
+        var basis = f.Preparation.AcceptedComposition;
+        var old = Assert.Single(f.Lifecycle.Containers);
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => f.PrepareAsync("consumer", "provider"));
+
+        Assert.Contains("component schemas of surviving mod 'consumer'", error.Message);
+        Assert.Same(basis, f.Preparation.AcceptedComposition);
+        Assert.Same(old, Assert.Single(f.Lifecycle.Containers));
+        Assert.Null(f.Preparation.PendingWireProjection);
+    }
+
+    [LuaCaptureFact]
     public async Task SequentialScratchRejectsReentryAndStaleTokensAcrossVms()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         f.Write("provider", Provider);
         f.Write("second", Provider.Replace("provider:", "second:"));
@@ -271,10 +292,9 @@ public sealed class ModLiveBindingsTests
         Assert.Equal(1, f.World.Count);
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task ReadyCandidateCannotPublishFromAnotherThreadOrAfterWorldResumes()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         f.Write("provider", Provider);
         await f.LoadCompositionAsync();
@@ -299,10 +319,9 @@ public sealed class ModLiveBindingsTests
         Assert.Equal(1, f.World.Count);
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task ADeletionPlaybackExceptionRequiresFailStopBeforePublication()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         f.Write("provider", Provider);
         await f.LoadCompositionAsync();
@@ -326,10 +345,9 @@ public sealed class ModLiveBindingsTests
         finally { f.World.RemoveListener(listener); }
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task WarmedPublicationDoesNotAllocateOrInvokeLua()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         f.Write("provider", Provider);
         await f.LoadCompositionAsync();
@@ -348,10 +366,9 @@ public sealed class ModLiveBindingsTests
         }
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task NewStartFailureOccursAfterPublishAndCannotRollBack()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         f.Disable("provider");
         f.Write("provider", Provider.Replace("print('provider:start')", "error('new-start-failed')"));

@@ -10,10 +10,9 @@ using Xunit;
 [Collection(nameof(WorkingDirectoryCollection))]
 public sealed class ModLiveCaptureTests
 {
-    [Fact]
+    [LuaCaptureFact]
     public async Task StartupPinsEntryPointAndLazyImportsBeforeAnyVmIsLoaded()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var tree = new ModTree();
         tree.Write("probe", "mod_info.json", """{"id":"probe"}""");
         tree.Write("probe", "Shared/main.lua", """
@@ -30,10 +29,9 @@ public sealed class ModLiveCaptureTests
         await tree.StartAsync(Assert.Single(registry.GetMods()), ExecutionSide.Server);
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task LazyImportCannotSeeNewSameSideFileAfterCapture()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var tree = new ModTree();
         tree.Write("probe", "mod_info.json", """{"id":"probe"}""");
         tree.Write("probe", "Shared/main.lua", """
@@ -48,10 +46,9 @@ public sealed class ModLiveCaptureTests
         await tree.StartAsync(Assert.Single(registry.GetMods()), ExecutionSide.Server);
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task StartupRejectsAnOversizedLazyModuleBeforePublication()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var tree = new ModTree();
         tree.Write("probe", "mod_info.json", """{"id":"probe"}""");
         tree.Write("probe", "Shared/main.lua", "return {}");
@@ -64,10 +61,9 @@ public sealed class ModLiveCaptureTests
         Assert.Contains("exceeds", error.Message);
     }
 
-    [Fact]
+    [LinuxOnlyFact]
     public async Task StartupRejectsSharedImportLinkToTheOtherSideEvenWhenNeverInvoked()
     {
-        if (!OperatingSystem.IsLinux()) return;
         using var tree = new ModTree();
         tree.Write("probe", "mod_info.json", """{"id":"probe"}""");
         string entry = tree.Write("probe", "Shared/main.lua", "return {}");
@@ -79,12 +75,11 @@ public sealed class ModLiveCaptureTests
         Assert.Contains("private.lua", error.Message);
     }
 
-    [Theory]
+    [LuaCaptureTheory]
     [InlineData(Side.Client, true)]
     [InlineData(Side.Server, false)]
     public async Task ExplicitSelectionUsesAcceptedSurvivorsAndFreshNewPackages(Side side, bool client)
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var tree = new ModTree();
         string config = tree.WriteRoot("mods.json", """{"disabled":["provider"]}""");
         tree.Write("consumer", "mod_info.json", """{"id":"consumer","version":"1.0.0","dependencies":{"client":[{"id":"provider","optional":true,"minVersion":"2.0.0"}]}}""");
@@ -116,10 +111,9 @@ public sealed class ModLiveCaptureTests
         Assert.Equal("""{"disabled":["provider"]}""", File.ReadAllText(config));
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task ExplicitSelectionRejectsUnsatisfiedDependencyWithoutAutoEnabling()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var tree = new ModTree();
         tree.WriteRoot("mods.json", """{"disabled":["consumer","provider"]}""");
         tree.Write("consumer", "mod_info.json", """{"id":"consumer","dependencies":{"shared":[{"id":"provider"}]}}""");
@@ -137,10 +131,9 @@ public sealed class ModLiveCaptureTests
         Assert.Empty(registry.GetMods());
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task SelectionRejectsAnEntryPointThatDisappearsBeforeComposition()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var tree = new ModTree();
         tree.WriteRoot("mods.json", """{"disabled":["new"]}""");
         tree.Write("new", "mod_info.json", """{"id":"new"}""");
@@ -156,10 +149,9 @@ public sealed class ModLiveCaptureTests
         Assert.Same(basis, registry.StartupDependencies);
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task SharedIdentityIsIndependentOfSideIdentity()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var tree = new ModTree();
         tree.Write("probe", "mod_info.json", """{"id":"probe"}""");
         tree.Write("probe", "Shared/main.lua", "return {}");
@@ -174,10 +166,9 @@ public sealed class ModLiveCaptureTests
         Assert.False(server.TryGetFile("Client/main.lua", out _));
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public void CaptureRejectsSameLengthMutationBetweenObservations()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var tree = new ModTree();
         string file = tree.Write("probe", "Shared/main.lua", "return 'first'");
         string root = Path.GetDirectoryName(Path.GetDirectoryName(file))!;

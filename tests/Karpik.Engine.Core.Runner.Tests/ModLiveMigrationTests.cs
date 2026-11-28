@@ -36,10 +36,9 @@ public sealed class ModLiveMigrationTests
         """;
 
 #if DEBUG
-    [Fact]
+    [LuaCaptureFact]
     public async Task ArtifactPolicyRejectsBeforeTopLevelLuaExecutes()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         await f.LoadAsync();
         f.Start();
@@ -55,10 +54,9 @@ public sealed class ModLiveMigrationTests
         Assert.Null(f.Preparation.PendingWireProjection);
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task PreparedSharedProofChangesForUnprojectedSharedSchemaAndIsUnavailableBeforeReady()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         await f.LoadAsync();
         f.Start();
@@ -78,10 +76,9 @@ public sealed class ModLiveMigrationTests
             .Replace("Renamed = { from = 'Name' }", "Renamed = { from = 'Name' }, Extra = { default = 8 }"))));
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task PreparedSharedSchemaProofUsesDeclarationsNotPrivateSideBytes()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         await f.LoadAsync();
         f.Start();
@@ -105,10 +102,9 @@ public sealed class ModLiveMigrationTests
         Assert.False(first.Proof.AsSpan().SequenceEqual(differentSchema.Proof));
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task SideOnlyEntryAttestsSharedHelperButNotPrivateSideSource()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         const string entry = "assert(require('shared_helper') ~= nil); return {}";
         f.WriteScript("Shared", "shared_helper.lua", "return 1");
@@ -128,10 +124,9 @@ public sealed class ModLiveMigrationTests
         Assert.False(first.AsSpan().SequenceEqual(Proof("return 2", entry)));
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task MigrationStagesExactValuesWireAndQueries_AndAbortKeepsOldWorld()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         await f.LoadAsync(Initial.Replace("Name = 'i32'", "Name = 'i32', " + Composite).Replace("components = {", Stable));
         f.Start();
@@ -218,10 +213,9 @@ public sealed class ModLiveMigrationTests
         Assert.Equal(1, f.World.GetPool<DynamicComponentAnchor>().Count);
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task SchemaReloadRejectsPendingDeletesUntilTheHostDrainsThem()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         await f.LoadAsync();
         f.Start();
@@ -244,7 +238,7 @@ public sealed class ModLiveMigrationTests
         Assert.Equal(1, f.World.GetPool<DynamicComponentAnchor>().Count);
     }
 
-    [Theory]
+    [LuaCaptureTheory]
     [InlineData("missing", "Value")]
     [InlineData("strict-version", "version")]
     [InlineData("missing-new-rule", "Added")]
@@ -258,7 +252,6 @@ public sealed class ModLiveMigrationTests
     [InlineData("bad-default", "Added")]
     public async Task UnsafeMigrationIsRejectedWithoutChangingOldData(string mode, string diagnostic)
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         await f.LoadAsync();
         f.Start();
@@ -288,10 +281,9 @@ public sealed class ModLiveMigrationTests
         Assert.Null(f.Preparation.PendingWireProjection);
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task NonparticipatingBorrowerAndMissingSourceRejectBeforePublication()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         await f.LoadAsync();
         f.Start();
@@ -310,10 +302,9 @@ public sealed class ModLiveMigrationTests
     }
 #endif
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task StandaloneReloadCannotUseAMigrationDeclaration()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         await f.LoadAsync();
         f.Start();

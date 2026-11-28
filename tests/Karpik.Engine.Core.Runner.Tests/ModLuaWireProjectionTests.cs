@@ -48,10 +48,9 @@ public sealed class ModLuaWireProjectionTests
         Assert.Contains(diagnostic, error.Message, StringComparison.OrdinalIgnoreCase);
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task Prepared_Lua_projection_has_a_distinct_claim_and_abort_keeps_the_accepted_projection()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         f.Write("provider", Source);
         f.Write("other", "return {}", disabled: true);
@@ -93,10 +92,9 @@ public sealed class ModLuaWireProjectionTests
         Assert.Throws<ObjectDisposedException>(() => previousBaseline.TryCapture([new(probeEntity, 8, 1)], 1));
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task Real_lua_projection_round_trips_declared_values_preserving_private_fields()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         f.Write("provider", Source);
         await f.LoadCompositionAsync();
@@ -138,10 +136,9 @@ public sealed class ModLuaWireProjectionTests
         finally { writerDomain.CallbackScope.Exit(); }
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task Release_survivor_cannot_change_wire_projection_through_optional_dependency()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture();
         f.Write("modifier", "return {}", disabled: true);
         f.Write("provider", Source.Replace("{'Value', 'Large'}", "(has_dependency('modifier') and {'Value'} or {'Value', 'Large'})"),

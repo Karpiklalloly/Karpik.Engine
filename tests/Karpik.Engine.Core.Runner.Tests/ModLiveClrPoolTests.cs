@@ -29,12 +29,11 @@ public sealed class ModLiveClrPoolTests
           end }} }
         """;
 
-    [Theory]
+    [LuaCaptureTheory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task UninitializedClrPool_IsNotInstalledOrAnnouncedByRejectedLiveCandidate(bool declareIdOnly)
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture(QuerySource, disabled: true);
         await f.LoadCompositionAsync();
         f.Start();
@@ -57,10 +56,9 @@ public sealed class ModLiveClrPoolTests
         Assert.Contains("startup", failure!.Message, StringComparison.OrdinalIgnoreCase);
     }
 
-    [Fact]
+    [LuaCaptureFact]
     public async Task ColdInitializedClrPool_SupportsLiveQueryAfterAbortAndCommitWithoutAnotherInit()
     {
-        if (!LuaSourceCapture.IsSupported) return;
         using var f = new Fixture(QuerySource, disabled: true);
         var pool = f.World.GetPool<Health>();
         int entity = f.World.NewEntity();
