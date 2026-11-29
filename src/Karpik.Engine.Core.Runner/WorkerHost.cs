@@ -5,7 +5,9 @@ using Microsoft.Extensions.Logging;
 namespace Karpik.Engine.Core.Runner;
 
 /// <summary>Runtime resources owned for the whole worker lifetime.</summary>
-internal sealed record WorkerRuntimeConfiguration(string ModuleDirectory, IDisposable? RuntimeLifetime);
+internal sealed record WorkerRuntimeConfiguration(string ModuleDirectory, IDisposable? RuntimeLifetime,
+    WorkerModLiveSupport? ModLiveSupport = null, Action? PumpRevisionControl = null,
+    Action? StopRevisionControl = null);
 
 /// <summary>
 /// Registers engine types or a static composition into the worker bootstrap.
@@ -24,7 +26,7 @@ internal delegate WorkerRuntimeConfiguration ConfigureWorkerRuntime(
 /// (<see cref="Program"/>) and game-specific Static hosts
 /// (<see cref="StaticEngineHost"/>) both drive this class.
 /// </summary>
-internal sealed class WorkerHost
+internal sealed partial class WorkerHost
 {
     private readonly ILoggerFactory _hostLoggerFactory = HostLogging.CreateDefaultFactory();
     private readonly ILogger<WorkerHost> _logger;
@@ -93,6 +95,7 @@ internal sealed class WorkerHost
         {
             try
             {
+                _bootstrap?.StopContentReloadAdmission();
                 StopIpc();
             }
             finally
@@ -108,6 +111,9 @@ internal sealed class WorkerHost
         CancellationToken cancellationToken)
     {
         var pipeName = launch.PipeName;
+        using var association = ModLiveLaunchAssociation.TakeFromEnvironment();
+        if (association is not null && (string.IsNullOrWhiteSpace(pipeName) || association.Identity.Side != launch.Side))
+            throw new InvalidDataException("Mod-live launch does not match this worker side or pipe.");
         var stateBase64 = launch.State;
         var stateFile = launch.StateFile;
         var waitForDebugger = launch.WaitForDebugger;
@@ -162,6 +168,7 @@ internal sealed class WorkerHost
         if (!string.IsNullOrEmpty(pipeName))
         {
             _ipcClient = new IpcClient(pipeName, _hostLoggerFactory);
+            if (association is not null) _ipcClient.ConfigureModLive(association);
 
             _ipcClient.OnStateRequest = GetHotReloadState;
             _ipcClient.OnMessageReceived += message =>
@@ -179,9 +186,9 @@ internal sealed class WorkerHost
 
             try
             {
-                _ipcClient.ConnectAsync().GetAwaiter().GetResult();
+                _ipcClient.ConnectAsync(cancellationToken).GetAwaiter().GetResult();
             }
-            catch (Exception ex)
+            catch (Exception ex) when (association is null)
             {
                 _logger.LogWarning(ex, "Failed to connect to watcher; running in standalone mode");
                 StopIpc();
@@ -205,6 +212,7 @@ internal sealed class WorkerHost
         {
             try
             {
+                _bootstrap?.StopContentReloadAdmission();
                 StopIpc();
             }
             finally
@@ -299,8 +307,16 @@ internal sealed class WorkerHost
         WorkerRuntimeConfiguration runtimeConfiguration =
             configureRuntime(side, bundleRoot, engineRoot, _bootstrap);
         _runtimeConfiguration = runtimeConfiguration;
-        if (_contentReloadInstanceId is { } instance)
-            ((EngineRunner)_bootstrap.Runner).EnableContentReload(instance);
+        var runner = (EngineRunner)_bootstrap.Runner;
+        if (_contentReloadInstanceId is { } instance) runner.EnableContentReload(instance);
+        if (_ipcClient?.ModLivePeer is { } peer)
+        {
+            var support = runtimeConfiguration.ModLiveSupport
+                ?? throw new InvalidOperationException("This worker runtime does not support paired mod-live control.");
+            support.BindIdentity?.Invoke(peer.Identity);
+            runner.EnableHostModLiveReload(ModLiveIpcProtocol.InitialRevision);
+            _liveControl = new(peer, runner, support);
+        }
 
         Dictionary<string, byte[]>? initialHotReloadData = null;
         if (_initialState != null && _initialState.ModuleStates.Count > 0)
@@ -312,12 +328,13 @@ internal sealed class WorkerHost
         _logger.LogDebug("Worker main thread: {ThreadId}", Environment.CurrentManagedThreadId);
         var mainThreadScheduler = _bootstrap.Initialize(Environment.CurrentManagedThreadId, _isRunning, initialHotReloadData);
         _mainThreadScheduler = mainThreadScheduler;
-        mainThreadScheduler.Execute();
+        mainThreadScheduler.RunUntilCompleted(_bootstrap.Startup);
         // The game loop must remain on the thread that owns this scheduler.
         // Awaiting in a console host may resume on a thread-pool thread instead.
-        _bootstrap.Startup.GetAwaiter().GetResult();
 
         _ipcClient?.SetScheduler(mainThreadScheduler);
+        if (_ipcClient is { } ipc && _liveControl is { } control)
+            ConfigureModLiveCapture(ipc, control, mainThreadScheduler);
 
         switch (side)
         {
@@ -327,27 +344,40 @@ internal sealed class WorkerHost
                            _bootstrap.ClientFrameMetrics))
                 {
                     Volatile.Write(ref _clientSimulationWorker, simulationWorker);
+                    ((EngineRunner)_bootstrap.Runner).SetCodeReloadBoundary(
+                        new ClientCodeReloadBoundary(simulationWorker, mainThreadScheduler));
                     try
                     {
                         _ipcClient?.SendReadyAsync(runtimeConfiguration.ModuleDirectory).Wait(cancellationToken);
-                        ClientLoop(mainThreadScheduler, simulationWorker, cancellationToken);
+                        RunWithModLiveControl(mainThreadScheduler,
+                            token => ClientLoop(mainThreadScheduler, simulationWorker, token), cancellationToken);
                     }
                     finally
                     {
+                        _bootstrap.StopContentReloadAdmission();
                         try
                         {
-                            StopIpc();
+                            runtimeConfiguration.StopRevisionControl?.Invoke();
+                            // Cleanup needs the control pump and the still-live worker/lease.
+                            mainThreadScheduler.RunUntilCompleted(_bootstrap.DrainCodeReloadForShutdownAsync());
                         }
                         finally
                         {
-                            Volatile.Write(ref _clientSimulationWorker, null);
+                            try { StopIpc(); }
+                            finally { Volatile.Write(ref _clientSimulationWorker, null); }
                         }
                     }
                 }
                 break;
             case Side.Server:
                 _ipcClient?.SendReadyAsync(runtimeConfiguration.ModuleDirectory).Wait(cancellationToken);
-                ServerLoop(mainThreadScheduler, cancellationToken);
+                try { RunWithModLiveControl(mainThreadScheduler, token => ServerLoop(mainThreadScheduler, token), cancellationToken); }
+                finally
+                {
+                    _bootstrap.StopContentReloadAdmission();
+                    runtimeConfiguration.StopRevisionControl?.Invoke();
+                    mainThreadScheduler.RunUntilCompleted(_bootstrap.DrainCodeReloadForShutdownAsync());
+                }
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(side), side, null);
@@ -358,6 +388,7 @@ internal sealed class WorkerHost
 
     private HotReloadState? GetHotReloadState()
     {
+        if (_bootstrap.IsCodeReloading) return null;
         _logger.LogInformation("Collecting hot reload state");
 
         try
@@ -390,6 +421,8 @@ internal sealed class WorkerHost
 
     private EditorRuntimeSnapshot? GetEditorSnapshot()
     {
+        // Never synchronously wait for worker control work while maintenance owns its reservation.
+        if (_bootstrap.IsCodeReloading) return null;
         ClientSimulationWorker? simulationWorker = Volatile.Read(ref _clientSimulationWorker);
         return simulationWorker is null
             ? CaptureEditorSnapshotOnCurrentThread()
@@ -416,26 +449,35 @@ internal sealed class WorkerHost
         var stopwatch = Stopwatch.StartNew();
         double nextTickTime = stopwatch.Elapsed.TotalSeconds;
         bool overloaded = false;
+        var pump = _runtimeConfiguration?.PumpRevisionControl;
 
         while (_isRunning.Value && !cancellationToken.IsCancellationRequested)
         {
-            double currentTime = stopwatch.Elapsed.TotalSeconds;
+            if (pump is not null) { mainThreadScheduler.Execute(); pump(); }
+            double currentTime = stopwatch.Elapsed.TotalSeconds - _bootstrap.CodeReloadPausedSeconds;
             int loops = 0;
 
             while (currentTime >= nextTickTime && loops < 5)
             {
                 mainThreadScheduler.Execute();
-                if (_stateCollected)
+                if (_stateCollected || _bootstrap.IsCodeReloading)
                 {
                     break;
                 }
+                if (!_bootstrap.IsApplicationRunning)
+                {
+                    _isRunning.Value = false;
+                    break;
+                }
+                currentTime = stopwatch.Elapsed.TotalSeconds - _bootstrap.CodeReloadPausedSeconds;
+                if (currentTime < nextTickTime) break;
 
                 _bootstrap.Loop(Application.TICK_DT);
                 nextTickTime += Application.TICK_DT;
                 loops++;
             }
 
-            if (_stateCollected)
+            if (_stateCollected || _bootstrap.IsCodeReloading)
             {
                 Thread.Yield();
                 continue;
@@ -454,7 +496,7 @@ internal sealed class WorkerHost
                 overloaded = false;
             }
 
-            double timeToSleep = nextTickTime - stopwatch.Elapsed.TotalSeconds;
+            double timeToSleep = nextTickTime - (stopwatch.Elapsed.TotalSeconds - _bootstrap.CodeReloadPausedSeconds);
             if (timeToSleep > 0.001)
             {
                 int sleepMs = (int)(timeToSleep * 1000);
@@ -475,21 +517,34 @@ internal sealed class WorkerHost
         var stopwatch = Stopwatch.StartNew();
         double lastSimulationRequestTime = 0;
         var metrics = _bootstrap.ClientFrameMetrics;
+        var pump = _runtimeConfiguration?.PumpRevisionControl;
 
         while (_isRunning.Value && !cancellationToken.IsCancellationRequested)
         {
             long frameStartedAt = Stopwatch.GetTimestamp();
-            double currentTime = stopwatch.Elapsed.TotalSeconds;
-
             mainThreadScheduler.Execute();
 
-            if (_stateCollected)
+            if (_stateCollected || _bootstrap.IsCodeReloading)
             {
+                if (!_stateCollected && pump is not null)
+                {
+                    if (simulationWorker.OwnsMaintenanceOnCurrentThread) pump();
+                    else if (simulationWorker.TryReserveFrame())
+                    {
+                        try { pump(); }
+                        finally { simulationWorker.CancelReservedFrame(); }
+                    }
+                }
                 Thread.Yield();
                 continue;
             }
 
             simulationWorker.ThrowIfFaulted();
+            if (!_bootstrap.IsApplicationRunning)
+            {
+                _isRunning.Value = false;
+                break;
+            }
             _bootstrap.RunMainThreadBegin();
 
             if (!simulationWorker.IsSimulationRunning)
@@ -502,7 +557,12 @@ internal sealed class WorkerHost
             {
                 try
                 {
+                    pump?.Invoke();
+                    if (!_bootstrap.IsApplicationRunning || _bootstrap.IsCodeReloading)
+                    { simulationWorker.CancelReservedFrame(); continue; }
                     _bootstrap.RunMainThreadFrameBegin();
+                    // Sample after the control pump, using time that excludes completed reload pauses.
+                    double currentTime = stopwatch.Elapsed.TotalSeconds - _bootstrap.CodeReloadPausedSeconds;
                     double deltaTime = Math.Min(currentTime - lastSimulationRequestTime, 0.1);
                     simulationWorker.StartReservedFrame(deltaTime);
                     lastSimulationRequestTime = currentTime;
@@ -516,6 +576,22 @@ internal sealed class WorkerHost
 
             _bootstrap.RunRender();
             metrics.PublishMainThreadFrame(Stopwatch.GetTimestamp() - frameStartedAt);
+        }
+    }
+
+    internal sealed class ClientCodeReloadBoundary(
+        ClientSimulationWorker worker, MainThreadScheduler scheduler) : ISimulationCodeReloadBoundary
+    {
+        public async ValueTask<IDisposable> EnterAsync(CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var lease = await scheduler.InvokeAsync(() =>
+                    worker.TryEnterMaintenance(out var acquired) ? acquired : null);
+                if (lease is not null) return lease;
+                await Task.Delay(1, cancellationToken).ConfigureAwait(false);
+            }
         }
     }
 }
