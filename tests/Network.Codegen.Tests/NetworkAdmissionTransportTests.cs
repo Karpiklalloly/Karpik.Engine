@@ -18,6 +18,76 @@ public sealed class NetworkAdmissionTransportTests
 {
     private static readonly byte[] IdentityA = NetworkAdmissionTestHarness.Identity(0x11);
 
+    [Theory]
+    [InlineData(null, AdmissionReason.Accepted)]
+    [InlineData(0L, AdmissionReason.Accepted)]
+    [InlineData(NetworkAdmissionTestHarness.WireHash, AdmissionReason.WireSchemaMismatch)]
+    public void Real_startup_systems_negotiate_even_without_modding(long? clientWireHash, AdmissionReason expected)
+    {
+        using var server = new LiteNetLibNetworkManager();
+        using var client = new LiteNetLibNetworkManager();
+        var schema = new TestSchema();
+        var config = new NetworkConfig { Address = "127.0.0.1", Port = server.GetFreePort(), Key = NetworkAdmissionTestHarness.Key };
+        NetworkAdmissionState? clientState = null;
+        if (clientWireHash is { } wire)
+        {
+            clientState = new NetworkAdmissionState();
+            clientState.PublishClient(NetworkAdmissionTestHarness.BuildRequest(wire));
+        }
+        server.ConnectionRequestEvent += request => request.AcceptIfKey(config.Key);
+        int serverAdmitted = 0;
+        AdmissionReason? clientDecision = null;
+        server.PeerAdmittedEvent += _ => serverAdmitted++;
+        client.PeerAdmittedEvent += _ => clientDecision = AdmissionReason.Accepted;
+        client.PeerAdmissionRejectedEvent += (_, reason, _) => clientDecision = reason;
+
+        new global::Network.Server.LiteNetLib.Systems.InitNetworkClientSystem(server, schema, config).Init();
+        new Karpik.Engine.Client.Network.LiteNetLib.Systems.InitNetworkClientSystem(client, schema, config, clientState).Init();
+
+        Assert.True(server.AdmissionArmed);
+        Assert.True(client.AdmissionArmed);
+        NetworkAdmissionTestHarness.PumpUntil(() => { server.PollEvents(); client.PollEvents(); }, () => clientDecision.HasValue);
+        Assert.Equal(expected, clientDecision);
+        Assert.Equal(expected == AdmissionReason.Accepted ? 1 : 0, serverAdmitted);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Legacy_disconnect_callback_can_read_additional_data(bool armAdmission)
+    {
+        using var server = new LiteNetLibNetworkManager();
+        server.ConfigureProtocolSchema(NetworkAdmissionTestHarness.SchemaHash);
+        if (armAdmission)
+        {
+            var state = new NetworkAdmissionState();
+            state.PublishServer(false, NetworkAdmissionTestHarness.AcceptAll);
+            Assert.True(server.TryConfigureAdmission(state, isServer: true, NetworkAdmissionTestHarness.ExchangeTimeout));
+        }
+        server.ConnectionRequestEvent += request => request.AcceptIfKey(NetworkAdmissionTestHarness.Key);
+        int port = server.GetFreePort();
+        server.Start(port);
+        byte[]? received = null;
+        server.PeerDisconnectedEvent += (_, info) =>
+        {
+            var data = Assert.IsType<LiteNetLibDisconnectInfo>(info).Info.AdditionalData;
+            received = data.GetRemainingBytesSpan().ToArray();
+        };
+        using var client = new RawAdmissionClient(manualHandshake: true, admissionMarker: false);
+        client.Connect(port, NetworkAdmissionTestHarness.Key);
+        void Pump() { server.PollEvents(); client.Poll(); }
+        NetworkAdmissionTestHarness.PumpUntil(Pump, () => client.Frames.Count > 0 && server.FirstPeer is not null);
+        byte[] payload = [10, 20, 30];
+        client.Peer!.Disconnect(payload);
+        NetworkAdmissionTestHarness.PumpUntil(Pump, () => received is not null);
+        Assert.Equal(payload, received);
+    }
+
+    private sealed class TestSchema : INetworkProtocolSchema
+    {
+        public long ProtocolSchemaHash => NetworkAdmissionTestHarness.SchemaHash;
+    }
+
     [Fact]
     public void Accepted_exchange_admits_each_side_once_before_any_gameplay()
     {

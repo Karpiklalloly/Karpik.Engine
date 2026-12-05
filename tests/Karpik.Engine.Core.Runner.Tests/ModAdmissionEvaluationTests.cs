@@ -167,6 +167,30 @@ public sealed class ModAdmissionEvaluationTests
         Assert.Equal(AdmissionReason.InvalidExchange, state.EvaluateServer(in header, [], ProtocolHash).Reason);
     }
 
+    [Fact]
+    public void Shuffled_records_preserve_rejection_order_without_allocations()
+    {
+        var state = ServerState([Requirement("A", "1"), Requirement("Ё🌦", "1")], wireHash: 0, compareIdentity: false);
+        var missing = CreateRequest(42, Rec("A", "2"));
+        var wrongWire = CreateRequest(42, Rec("Ё🌦", "2"), Rec("A", "2"));
+        var wrongVersion = CreateRequest(0, Rec("Ё🌦", "2"), Rec("A", "2"));
+        var valid = CreateRequest(0, Rec("Ё🌦", "1"), Rec("cosmetic", "0"), Rec("A", "1"));
+
+        Assert.Equal(AdmissionReason.MissingRequiredMod, Decide(state, missing).Reason);
+        Assert.Equal("Ё🌦", ModId(Decide(state, missing)));
+        Assert.Equal(AdmissionReason.WireSchemaMismatch, Decide(state, wrongWire).Reason);
+        Assert.Equal(AdmissionReason.ReleaseVersionMismatch, Decide(state, wrongVersion).Reason);
+        Assert.Equal("A", ModId(Decide(state, wrongVersion)));
+        Assert.Equal(AdmissionReason.Accepted, Decide(state, valid).Reason);
+
+        var reason = AdmissionReason.Accepted;
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 1000; i++) reason |= Decide(state, valid).Reason;
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(AdmissionReason.Accepted, reason);
+        Assert.Equal(0L, allocated);
+    }
+
     private static NetworkAdmissionState ServerState(LuaAdmissionInput.Requirement[] requirements, long wireHash,
         bool compareIdentity)
     {

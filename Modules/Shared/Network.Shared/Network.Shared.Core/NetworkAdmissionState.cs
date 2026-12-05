@@ -28,13 +28,13 @@ public sealed class NetworkAdmissionState
 
     private volatile Snapshot? _snapshot;
 
-    /// <summary>True when the server compares versions or identities; an empty set is accepted without comparisons.</summary>
+    /// <summary>True when unmarked clients must be rejected because the server requires client mods.</summary>
     public bool HasRequiredClientMods => _snapshot?.HasRequiredClientMods ?? false;
 
     /// <summary>True when this side published a client request body, i.e. the exchange has something to send.</summary>
     public bool HasClientRequest => _snapshot?.ClientRequestBody is not null;
 
-    /// <summary>True when this side published a server policy, including the empty accept-all one.</summary>
+    /// <summary>True when this side published a server policy, including one without required mods.</summary>
     public bool HasServerPolicy => _snapshot is { IsServer: true };
 
     /// <summary>Publishes the encoded request body of this client. The protocol schema hash stays 0 until <see cref="WriteClientRequest"/>.</summary>
@@ -52,7 +52,20 @@ public sealed class NetworkAdmissionState
             clientRequestBody: requestBody.ToArray(), evaluator: null);
     }
 
-    /// <summary>Publishes the server evaluator. Replacing the evaluator is the only live re-admission path.</summary>
+    /// <summary>Publishes a client request without mod records or a wire projection.</summary>
+    public void PublishEmptyClient()
+    {
+        Span<byte> body = stackalloc byte[AdmissionCodec.RequestHeaderBytes];
+        AdmissionCodec.TryWriteRequestHeader(body, new AdmissionRequestHeader(AdmissionCodec.ExchangeRevision, 0, 0, 0));
+        PublishClient(body);
+    }
+
+    /// <summary>Publishes the server policy for a host without required mods or a wire projection.</summary>
+    public void PublishEmptyServer() => PublishServer(false,
+        static (in AdmissionRequestHeader header, ReadOnlySpan<byte> _, long _) =>
+            Outcome(header.WireSchemaHash == 0 ? AdmissionReason.Accepted : AdmissionReason.WireSchemaMismatch));
+
+    /// <summary>Publishes the server evaluator, including when no client mods are required.</summary>
     public void PublishServer(bool hasRequiredClientMods, ServerEvaluator evaluator)
     {
         ArgumentNullException.ThrowIfNull(evaluator);
@@ -81,7 +94,8 @@ public sealed class NetworkAdmissionState
         if (snapshot is null || !snapshot.IsServer) return Outcome(AdmissionReason.InvalidExchange);
         ServerEvaluator? evaluator = snapshot.Evaluator;
         if (evaluator is null) return Outcome(AdmissionReason.InvalidExchange);
-        if (!snapshot.HasRequiredClientMods) return Outcome(AdmissionReason.Accepted);
+        if (header.Revision != AdmissionCodec.ExchangeRevision || header.ProtocolSchemaHash != protocolSchemaHash)
+            return Outcome(AdmissionReason.BaseIncompatible);
         return evaluator(in header, records, protocolSchemaHash);
     }
 

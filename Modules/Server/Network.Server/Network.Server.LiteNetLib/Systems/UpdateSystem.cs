@@ -18,20 +18,21 @@ public class InitNetworkClientSystem(
         manager.Start(config.Port);
     }
 
-    /// <summary>Arms the admission gate before the port is bound; a state nobody published stays legacy.</summary>
     private void ConfigureAdmission()
     {
-        if (manager is not INetworkAdmission admission)
+        if (manager is INetworkAdmission admission)
         {
-            if (admissionState?.HasRequiredClientMods == true)
+            var state = admissionState ?? new NetworkAdmissionState();
+            bool prepared = state.HasServerPolicy;
+            if (!prepared) state.PublishEmptyServer();
+            if (admission.TryConfigureAdmission(state, isServer: true, config.AdmissionTimeout)) return;
+            if (prepared)
                 throw new InvalidOperationException(
-                    "The active ModSet requires client mods, but the network transport does not support admission. Refusing to bind the port.");
-            return;
+                    "The network transport rejected the admission configuration. Refusing to bind the port.");
         }
-        if (admissionState is null || !admissionState.HasServerPolicy) return;
-        if (!admission.TryConfigureAdmission(admissionState, isServer: true, config.AdmissionTimeout))
+        if (admissionState?.HasRequiredClientMods == true)
             throw new InvalidOperationException(
-                "The network transport rejected the admission configuration. Refusing to bind the port.");
+                "The active ModSet requires client mods, but the network transport does not support admission. Refusing to bind the port.");
     }
 
 }

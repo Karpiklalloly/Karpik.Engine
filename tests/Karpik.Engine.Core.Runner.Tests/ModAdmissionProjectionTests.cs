@@ -50,8 +50,7 @@ public sealed class ModAdmissionProjectionTests
         tree.Write(string.Empty);
         var composition = await tree.CompositionAsync(ExecutionSide.Server);
 
-        var error = Assert.Throws<InvalidDataException>(() => LuaModAdmissionPolicy.Build(
-            ExecutionSide.Server, composition, [], null, compareIdentity: true, cancellationToken: default));
+        var error = Assert.Throws<InvalidDataException>(() => LuaModAdmissionPolicy.CaptureClientProjections(composition, default));
 
         Assert.Contains("probe", error.Message);
     }
@@ -72,12 +71,25 @@ public sealed class ModAdmissionProjectionTests
         Assert.True(state.HasRequiredClientMods);
     }
 
+    [LuaCaptureFact]
+    public async Task Debug_server_rejects_a_shared_slice_changed_after_preparation()
+    {
+        using var tree = new ProjectionTree();
+        tree.Write("return 1");
+        var composition = await tree.CompositionAsync(ExecutionSide.Server);
+        File.WriteAllText(Path.Combine(tree.Root, "Mods", "probe", "Shared", "main.lua"), "return { changed = true }");
+
+        var error = Assert.Throws<InvalidDataException>(() => ServerState(composition, compareIdentity: true));
+        Assert.Contains("Shared Lua slice changed", error.Message);
+    }
+
     private static NetworkAdmissionState ServerState(ModStartupDependencies composition, bool compareIdentity)
     {
         var definition = composition.PackagesById["probe"].Definition;
         using var container = new ModContainer(definition, new StubRuntime());
+        var projections = compareIdentity ? LuaModAdmissionPolicy.CaptureClientProjections(composition, default) : null;
         var input = LuaModAdmissionPolicy.Build(ExecutionSide.Server, composition, [container], null,
-            compareIdentity, default);
+            compareIdentity, default, projections);
         Assert.NotNull(input);
         var state = new NetworkAdmissionState();
         input!.Publish(state);

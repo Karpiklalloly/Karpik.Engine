@@ -23,16 +23,16 @@ public sealed class ModAdmissionPreparationTests
         f.Write("extra", "return {}", requiredForClient: true);
         f.Disable("extra");
         await f.LoadAsync();
-        f.Start();
         var request = await f.ClientRequestAsync();
+        f.Start(useScheduler: true);
 
         Assert.Equal(AdmissionReason.Accepted, f.Evaluate(request).Reason);
 
-        var rejected = await f.PrepareAsync("root", "extra");
+        var rejected = f.Prepare("root", "extra");
         rejected.Dispose(); // Staged but never activated: the published snapshot must not change.
         Assert.Equal(AdmissionReason.Accepted, f.Evaluate(request).Reason);
 
-        using (var activated = await f.PrepareAsync("root", "extra"))
+        using (var activated = f.Prepare("root", "extra"))
         {
             activated.PrepareActivation(default);
             activated.Activate();
@@ -94,7 +94,11 @@ public sealed class ModAdmissionPreparationTests
         internal readonly ModsLifecycleManager Lifecycle;
         internal readonly EcsDefaultWorld World = new();
         internal readonly ComponentQueryPreparer Bindings;
-        internal readonly LuaSimulationPreparation Preparation;
+        private MainThreadScheduler? _scheduler;
+        private readonly LuaComponentRegistry _components = new(new ClrComponentBindings([]));
+        private readonly ComponentSchemaRegistry _schemas = new();
+        private LuaSimulationPreparation? _preparation;
+        internal LuaSimulationPreparation Preparation => _preparation!;
         internal NetworkAdmissionState Admission => _admission;
 
         internal Fixture()
@@ -113,12 +117,7 @@ public sealed class ModAdmissionPreparationTests
             Job.Initialize(_jobs);
             _registry = new ModsRegistry(fileSystem: fs);
             Lifecycle = new ModsLifecycleManager(new LuaScriptLoader(fs, NullLogger<IScriptLoader>.Instance));
-            var components = new LuaComponentRegistry(new ClrComponentBindings([]));
-            var schemas = new ComponentSchemaRegistry();
-            Bindings = new ComponentQueryPreparer(World, components.Bindings, schemas, _scope);
-            Preparation = new LuaSimulationPreparation(_registry, Lifecycle, _application, new SystemRegistry(), new Time(),
-                components, schemas, Bindings, _scope, new ScriptSystemOptions(),
-                NullLogger<IScriptLoader>.Instance, admissionState: _admission);
+            Bindings = new ComponentQueryPreparer(World, _components.Bindings, _schemas, _scope);
         }
 
         internal void Write(string id, string source, bool requiredForClient, bool withClient = true)
@@ -142,13 +141,25 @@ public sealed class ModAdmissionPreparationTests
             startup.CompleteStartupWithoutContent(default);
         }
 
-        internal void Start() => Preparation.PrepareAsync(default).GetAwaiter().GetResult();
+        internal void Start(bool useScheduler = false)
+        {
+            if (useScheduler)
+                _scheduler = new MainThreadScheduler(Environment.CurrentManagedThreadId, NullLoggerFactory.Instance);
+            _preparation = new LuaSimulationPreparation(_registry, Lifecycle, _application, new SystemRegistry(), new Time(),
+                _components, _schemas, Bindings, _scope, new ScriptSystemOptions(),
+                NullLogger<IScriptLoader>.Instance, mainThreadScheduler: _scheduler, admissionState: _admission);
+            var start = Preparation.PrepareAsync(default).AsTask();
+            if (_scheduler is { } scheduler) scheduler.RunUntilCompleted(start);
+            else start.GetAwaiter().GetResult();
+        }
 
-        internal async Task<ISimulationCodeReloadCandidate> PrepareAsync(params string[] ids)
+        internal ISimulationCodeReloadCandidate Prepare(params string[] ids)
         {
             var basis = Preparation.AcceptedComposition!;
             var target = ModsRegistry.ComposeSelection(_registry.DiscoverSelection(basis, ids), []);
-            return await Preparation.PrepareLiveAsync(basis, target, default);
+            var candidate = Preparation.PrepareLiveAsync(basis, target, default).AsTask();
+            _scheduler!.RunUntilCompleted(candidate);
+            return candidate.GetAwaiter().GetResult();
         }
 
         internal async Task<byte[]> ClientRequestAsync(long protocolSchemaHash = 0)
@@ -195,7 +206,8 @@ public sealed class ModAdmissionPreparationTests
 
         public void Dispose()
         {
-            Preparation.Dispose();
+            _preparation?.Dispose();
+            _scheduler?.Dispose();
             Lifecycle.Dispose();
             Bindings.Dispose();
             _scope.Dispose();

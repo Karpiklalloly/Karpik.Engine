@@ -72,18 +72,19 @@ public sealed class NetworkAdmissionDecisionTests
         Assert.Equal(0, decision.ModIdLength);
     }
 
-    [Fact]
-    public void An_empty_required_set_is_accepted_without_running_the_comparator()
+    [Theory]
+    [InlineData(AdmissionCodec.ExchangeRevision, 0L, AdmissionReason.Accepted)]
+    [InlineData(AdmissionCodec.ExchangeRevision, NetworkAdmissionTestHarness.WireHash, AdmissionReason.WireSchemaMismatch)]
+    [InlineData(AdmissionCodec.ExchangeRevision + 1, 0L, AdmissionReason.BaseIncompatible)]
+    public void An_empty_required_set_still_checks_the_exchange_and_wire(ushort revision, long wireHash, AdmissionReason reason)
     {
-        byte[] records = NetworkAdmissionTestHarness.BuildRecords(("R", "1.0.0", ExpectedIdentity));
-        var header = NetworkAdmissionTestHarness.Header(1, NetworkAdmissionTestHarness.SchemaHash,
-            NetworkAdmissionTestHarness.WireHash);
+        byte[] records = NetworkAdmissionTestHarness.BuildRecords(("cosmetic", "1.0.0", ExpectedIdentity));
+        var header = new AdmissionRequestHeader(revision, 1, NetworkAdmissionTestHarness.SchemaHash, wireHash);
         var server = new NetworkAdmissionState();
-        server.PublishServer(false, RefuseComparison);
+        server.PublishServer(false, EvaluateEmptyWire);
 
         Assert.False(server.HasRequiredClientMods);
-        Assert.Equal(AdmissionReason.Accepted,
-            server.EvaluateServer(in header, records, NetworkAdmissionTestHarness.SchemaHash).Reason);
+        Assert.Equal(reason, server.EvaluateServer(in header, records, NetworkAdmissionTestHarness.SchemaHash).Reason);
     }
 
     [Fact]
@@ -133,7 +134,6 @@ public sealed class NetworkAdmissionDecisionTests
         return new AdmissionDecision(AdmissionReason.Accepted, default);
     }
 
-    private static AdmissionDecision RefuseComparison(in AdmissionRequestHeader header, ReadOnlySpan<byte> records,
-        long protocolSchemaHash) =>
-        throw new InvalidOperationException("An empty required set must not invoke the comparator.");
+    private static AdmissionDecision EvaluateEmptyWire(in AdmissionRequestHeader header, ReadOnlySpan<byte> records,
+        long protocolSchemaHash) => new(header.WireSchemaHash == 0 ? AdmissionReason.Accepted : AdmissionReason.WireSchemaMismatch, default);
 }

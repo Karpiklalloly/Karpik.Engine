@@ -19,12 +19,13 @@ public class InitNetworkClientSystem(
         manager.Connect(config.Address, config.Port, config.Key);
     }
 
-    /// <summary>Opts in before Start/Connect when preparation published a client request; otherwise stays legacy.</summary>
     private void ConfigureAdmission()
     {
-        if (manager is not INetworkAdmission admission || admissionState is null) return;
-        if (!admissionState.HasClientRequest) return;
-        if (!admission.TryConfigureAdmission(admissionState, isServer: false, config.AdmissionTimeout))
+        if (manager is not INetworkAdmission admission) return;
+        var state = admissionState ?? new NetworkAdmissionState();
+        bool prepared = state.HasClientRequest;
+        if (!prepared) state.PublishEmptyClient();
+        if (!admission.TryConfigureAdmission(state, isServer: false, config.AdmissionTimeout) && prepared)
             throw new InvalidOperationException(
                 "The network transport rejected the admission configuration; connecting is refused.");
     }

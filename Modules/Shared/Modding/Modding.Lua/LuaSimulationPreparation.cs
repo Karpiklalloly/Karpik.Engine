@@ -70,6 +70,7 @@ public sealed class LuaSimulationPreparation(
         IReadOnlyList<ModDefinition> definitions = startup is not null ? startup.ScriptedMods :
             registry.GetMods().OrderBy(definition => definition.MetaData.Id, StringComparer.Ordinal).ToArray();
         await _lifecycle.Load(definitions, _side, cancellationToken);
+        var projections = await CaptureAdmissionProjectionsAsync(startup, cancellationToken).ConfigureAwait(false);
         await OnOwnerAsync(() =>
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -88,7 +89,7 @@ public sealed class LuaSimulationPreparation(
             }
             var wire = PrepareWire(vms, catalog: null);
             wire?.Domain.ActivateRevision();
-            var admission = BuildAdmission(startup, vms, wire, cancellationToken);
+            var admission = BuildAdmission(startup, vms, wire, cancellationToken, projections);
             PublishAdmission(admission);
             _current = new Revision(vms, startup, wire, admission);
             for (int i = 0; i < _current.Systems.Length; i++)
@@ -327,6 +328,8 @@ public sealed class LuaSimulationPreparation(
                 ? await _lifecycle.PrepareReload(toLoad, _side, mainThreadScheduler, _logger, cancellationToken)
                 : await ((ModsLifecycleManager)_lifecycle).PreparePinned(toLoad, _side, mainThreadScheduler, _logger, cancellationToken,
                     recaptureSource: schemaReload, checkCapture);
+            var composition = target ?? basis.Composition?.WithScriptDefinitions(pending.Select(static owner => owner.ModDefinition).ToArray());
+            var projections = await CaptureAdmissionProjectionsAsync(composition, cancellationToken).ConfigureAwait(false);
             return await OnOwnerAsync<ISimulationCodeReloadCandidate>(() =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -361,9 +364,8 @@ public sealed class LuaSimulationPreparation(
                     cancellationToken.ThrowIfCancellationRequested();
                     Bind(vm, catalog);
                 }
-                var composition = target ?? basis.Composition?.WithScriptDefinitions(pending.Select(static owner => owner.ModDefinition).ToArray());
                 wire = PrepareWire(next, catalog);
-                var admission = BuildAdmission(composition, next, wire, cancellationToken);
+                var admission = BuildAdmission(composition, next, wire, cancellationToken, projections);
                 return _pending = new Candidate(this, new Revision(next, composition, wire, admission), catalog, created, retiring, basis.Wire,
                     legacy: target is null && !schemaReload, proveSchema: target is not null || checkCapture is not null);
             });
@@ -434,11 +436,26 @@ public sealed class LuaSimulationPreparation(
         catch { domain.Dispose(); throw; }
     }
 
-    /// <summary>Stages the admission input for a revision; the policy is cold path and runs before activation.</summary>
+    private ValueTask<Dictionary<string, LuaModAdmissionPolicy.ClientProjection>?> CaptureAdmissionProjectionsAsync(
+        ModStartupDependencies? composition, CancellationToken cancellationToken)
+    {
+#if DEBUG
+        if (_side == ExecutionSide.Server && composition is not null)
+        {
+            // Without a scheduler the standalone caller runs synchronously; a live host must keep its pump free.
+            if (mainThreadScheduler is null)
+                return new(LuaModAdmissionPolicy.CaptureClientProjections(composition, cancellationToken));
+            return new(Task.Run<Dictionary<string, LuaModAdmissionPolicy.ClientProjection>?>(
+                () => LuaModAdmissionPolicy.CaptureClientProjections(composition, cancellationToken), cancellationToken));
+        }
+#endif
+        return new(result: null);
+    }
+
     private LuaAdmissionInput? BuildAdmission(ModStartupDependencies? composition, Vm[] vms, WireProjection? wire,
-        CancellationToken cancellationToken) => LuaModAdmissionPolicy.Build(_side, composition,
-        Array.ConvertAll(vms, static vm => vm.Container), wire, LuaModAdmissionPolicy.CompareProjectionIdentity,
-        cancellationToken);
+        CancellationToken cancellationToken, Dictionary<string, LuaModAdmissionPolicy.ClientProjection>? projections) =>
+        LuaModAdmissionPolicy.Build(_side, composition, Array.ConvertAll(vms, static vm => vm.Container), wire,
+            LuaModAdmissionPolicy.CompareProjectionIdentity, cancellationToken, projections);
 
     private void PublishAdmission(LuaAdmissionInput? admission)
     {

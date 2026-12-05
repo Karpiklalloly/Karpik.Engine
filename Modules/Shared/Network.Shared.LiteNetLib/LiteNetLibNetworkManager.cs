@@ -586,20 +586,26 @@ public class LiteNetLibNetworkManager : IRevisionTransitionNetwork, INetworkAdmi
                 ExitAwaitingExchange(peer);
             }
         }
-        // Do not retain the library's borrowed AdditionalData (nor an unadmitted peer) through maintenance.
-        if (info.AdditionalData is { IsNull: false } additionalData) additionalData.Recycle();
-
         if (!RevisionEnabled)
         {
-            if (rawPeer is not null && _peers.TryRemove(rawPeer, out var disconnected))
+            try
             {
-                disconnected.SchemaValidated = false;
-                RemoveFromGameplayRoster(disconnected);
-                PeerDisconnectedEvent?.Invoke(disconnected, new LiteNetLibDisconnectInfo(info));
+                if (rawPeer is not null && _peers.TryRemove(rawPeer, out var disconnected))
+                {
+                    disconnected.SchemaValidated = false;
+                    RemoveFromGameplayRoster(disconnected);
+                    PeerDisconnectedEvent?.Invoke(disconnected, new LiteNetLibDisconnectInfo(info));
+                }
+            }
+            finally
+            {
+                if (info.AdditionalData is { IsNull: false } data) data.Recycle();
             }
             return;
         }
 
+        // The deferred revision callback cannot retain the library's borrowed data.
+        if (info.AdditionalData is { IsNull: false } additionalData) additionalData.Recycle();
         if (rawPeer is null || !_peers.TryRemove(rawPeer, out var removed) || !removed.SchemaValidated)
             return;
         removed.SchemaValidated = false;

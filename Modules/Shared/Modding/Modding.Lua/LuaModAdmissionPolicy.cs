@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Collections.Immutable;
 using System.Security.Cryptography;
 using System.Text;
@@ -26,14 +27,46 @@ internal static class LuaModAdmissionPolicy
     /// <summary>Builds the staged admission input; <paramref name="compareIdentity"/> is fixed for the whole session.</summary>
     internal static LuaAdmissionInput? Build(ExecutionSide side, ModStartupDependencies? composition,
         IReadOnlyList<ModContainer> containers, IRevisionReplicaProjection? wire, bool compareIdentity,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, IReadOnlyDictionary<string, ClientProjection>? projections = null)
     {
         long wireSchemaHash = wire?.SchemaHash ?? 0;
         if (composition is null)
             return side == ExecutionSide.Server ? LuaAdmissionInput.EmptyServer : null;
         return side == ExecutionSide.Server
-            ? BuildServer(composition, containers, wireSchemaHash, compareIdentity, cancellationToken)
+            ? BuildServer(composition, containers, wireSchemaHash, compareIdentity, cancellationToken, projections)
             : BuildClient(composition, wireSchemaHash, cancellationToken);
+    }
+
+    internal readonly record struct ClientProjection(string SharedIdentity, byte[] Identity);
+
+    // The capture worker only sees immutable package metadata, not simulation VMs or ECS state.
+    internal static Dictionary<string, ClientProjection> CaptureClientProjections(ModStartupDependencies composition,
+        CancellationToken cancellationToken)
+    {
+        var required = RequiredClosure(composition, cancellationToken);
+        var projections = new Dictionary<string, ClientProjection>(required.Count, StringComparer.Ordinal);
+        int remainingFiles = LuaSourceCapture.MaximumSetFiles;
+        int remainingBytes = LuaSourceCapture.MaximumSetBytes;
+        foreach (string id in required)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var definition = composition.PackagesById[id].Definition;
+            if (definition.MetaData.ContentOnly)
+                throw new InvalidDataException($"Mod '{id}' is contentOnly and cannot be required for the client on a Debug server.");
+            try
+            {
+                var (shared, client, files, bytes) = LuaSourceCapture.CaptureClientProjection(
+                    definition.Directory, remainingFiles, remainingBytes, cancellationToken);
+                remainingFiles -= files;
+                remainingBytes -= bytes;
+                projections.Add(id, new ClientProjection(shared, ProjectionIdentity(shared, client)));
+            }
+            catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or PlatformNotSupportedException)
+            {
+                throw new InvalidDataException($"Mod '{id}' has no readable Shared/ and Client/ Lua projection on a Debug server: {error.Message}", error);
+            }
+        }
+        return projections;
     }
 
     /// <summary>Ordinal, deduplicated required client ids derived from the published composition; the pure unit under test.</summary>
@@ -80,20 +113,13 @@ internal static class LuaModAdmissionPolicy
     }
 
     private static LuaAdmissionInput BuildServer(ModStartupDependencies composition, IReadOnlyList<ModContainer> containers,
-        long wireSchemaHash, bool compareIdentity, CancellationToken cancellationToken)
+        long wireSchemaHash, bool compareIdentity, CancellationToken cancellationToken,
+        IReadOnlyDictionary<string, ClientProjection>? projections)
     {
         var required = RequiredClosure(composition, cancellationToken);
-        if (compareIdentity)
-        {
-            // Debug compares identities, which a content-only mod cannot provide.
-            foreach (string id in required)
-                if (composition.PackagesById[id].Definition.MetaData.ContentOnly)
-                    throw new InvalidDataException(
-                        $"Mod '{id}' is contentOnly and cannot be required for the client on a Debug server.");
-        }
         RequireWireCoverage(containers, required);
 
-        var sources = PreparedSources(containers);
+        var sources = compareIdentity ? PreparedSources(containers) : null;
         var entries = new LuaAdmissionInput.Requirement[required.Count];
         int index = 0;
         foreach (string id in required)
@@ -102,8 +128,7 @@ internal static class LuaModAdmissionPolicy
             byte[] idBytes = Encoding.UTF8.GetBytes(id);
             byte[] versionBytes = Encoding.UTF8.GetBytes(composition.NodesById[id].Version ?? string.Empty);
             RequireProtocolBounds(id, idBytes.Length, versionBytes.Length);
-            byte[] identity = compareIdentity ? ExpectedIdentity(id, composition.PackagesById[id].Definition, sources,
-                cancellationToken) : [];
+            byte[] identity = compareIdentity ? ExpectedIdentity(id, sources!, projections) : [];
             entries[index++] = new LuaAdmissionInput.Requirement(idBytes, versionBytes, identity);
         }
         return LuaAdmissionInput.ForServer(entries, wireSchemaHash, compareIdentity);
@@ -170,25 +195,14 @@ internal static class LuaModAdmissionPolicy
         return sources;
     }
 
-    /// <summary>Cold, inert observation of the installed package's client projection, verified against the prepared Shared slice.</summary>
-    private static byte[] ExpectedIdentity(string id, ModDefinition definition,
-        Dictionary<string, ModScriptSource> sources, CancellationToken cancellationToken)
+    private static byte[] ExpectedIdentity(string id, Dictionary<string, ModScriptSource> sources,
+        IReadOnlyDictionary<string, ClientProjection>? projections)
     {
-        (string Shared, string Client) slices;
-        try
-        {
-            slices = LuaSourceCapture.CaptureClientProjection(definition.Directory, cancellationToken);
-        }
-        catch (Exception error) when (error is not OperationCanceledException)
-        {
-            throw new InvalidDataException(
-                $"Mod '{id}' has no readable Shared/ and Client/ Lua projection on a Debug server: {error.Message}", error);
-        }
-        if (!sources.TryGetValue(id, out var prepared))
-            throw new InvalidDataException($"Mod '{id}' has no prepared Shared identity for the admission snapshot.");
-        if (!string.Equals(slices.Shared, prepared.SharedIdentity, StringComparison.Ordinal))
+        if (projections is null || !projections.TryGetValue(id, out var projection) || !sources.TryGetValue(id, out var prepared))
+            throw new InvalidDataException($"Mod '{id}' has no prepared client projection or Shared identity for the admission snapshot.");
+        if (!string.Equals(projection.SharedIdentity, prepared.SharedIdentity, StringComparison.Ordinal))
             throw new InvalidDataException($"Mod '{id}' Shared Lua slice changed after preparation.");
-        return ProjectionIdentity(slices.Shared, slices.Client);
+        return projection.Identity;
     }
 
     /// <summary>Domain-tagged, length-framed recipe over the scripted projection; the server SideIdentity is never an input.</summary>
@@ -221,6 +235,7 @@ internal sealed class LuaAdmissionInput
 
     private readonly byte[]? _clientRequestBody;
     private readonly Requirement[]? _required;
+    private readonly FrozenDictionary<string, int>? _requiredIndex;
     private readonly long _wireSchemaHash;
     private readonly bool _compareIdentity;
 
@@ -233,6 +248,12 @@ internal sealed class LuaAdmissionInput
     private LuaAdmissionInput(Requirement[] required, long wireSchemaHash, bool compareIdentity)
     {
         _required = required;
+        if (required.Length != 0)
+        {
+            var index = new Dictionary<string, int>(required.Length, StringComparer.Ordinal);
+            for (int i = 0; i < required.Length; i++) index.Add(Encoding.UTF8.GetString(required[i].IdBytes), i);
+            _requiredIndex = index.ToFrozenDictionary(StringComparer.Ordinal);
+        }
         _wireSchemaHash = wireSchemaHash;
         _compareIdentity = compareIdentity;
     }
@@ -259,61 +280,37 @@ internal sealed class LuaAdmissionInput
     private AdmissionDecision Evaluate(in AdmissionRequestHeader header, ReadOnlySpan<byte> records,
         long protocolSchemaHash)
     {
-        if (header.Revision != AdmissionCodec.ExchangeRevision || header.ProtocolSchemaHash != protocolSchemaHash)
-            return new AdmissionDecision(AdmissionReason.BaseIncompatible, default);
-        if (!IsWellFormed(records, header.RecordCount))
+        if (header.RecordCount > AdmissionCodec.MaxRecords)
             return new AdmissionDecision(AdmissionReason.InvalidExchange, default);
 
         var required = _required!;
-        Span<byte> version = stackalloc byte[AdmissionCodec.MaxVersionBytes];
-        Span<byte> identity = stackalloc byte[AdmissionCodec.ProjectionIdentityBytes];
-        foreach (var requirement in required)
-            if (!TryFind(records, requirement.IdBytes, version, out _, identity, out _))
-                return new AdmissionDecision(AdmissionReason.MissingRequiredMod, requirement.IdBytes);
+        Span<byte> matches = stackalloc byte[required.Length];
+        matches.Clear();
+        Span<char> idChars = stackalloc char[AdmissionCodec.MaxModIdBytes];
+        var lookup = _requiredIndex?.GetAlternateLookup<ReadOnlySpan<char>>();
+        for (int i = 0; i < header.RecordCount; i++)
+        {
+            if (!AdmissionCodec.TryReadRecord(ref records, out var id, out var version, out var identity))
+                return new AdmissionDecision(AdmissionReason.InvalidExchange, default);
+            if (lookup is not { } index) continue;
+            int length = Encoding.UTF8.GetChars(id, idChars);
+            if (!index.TryGetValue(idChars[..length], out int slot)) continue;
+            if (matches[slot] != 0) return new AdmissionDecision(AdmissionReason.InvalidExchange, default);
+            bool match = _compareIdentity ? identity.SequenceEqual(required[slot].ProjectionIdentity)
+                : version.SequenceEqual(required[slot].VersionBytes);
+            matches[slot] = match ? (byte)1 : (byte)2;
+        }
+        if (!records.IsEmpty) return new AdmissionDecision(AdmissionReason.InvalidExchange, default);
+
+        int missing = matches.IndexOf((byte)0);
+        if (missing >= 0)
+            return new AdmissionDecision(AdmissionReason.MissingRequiredMod, required[missing].IdBytes);
         if (header.WireSchemaHash != _wireSchemaHash)
             return new AdmissionDecision(AdmissionReason.WireSchemaMismatch, default);
-        foreach (var requirement in required)
-        {
-            if (!TryFind(records, requirement.IdBytes, version, out var versionLength, identity, out var identityLength))
-                continue;
-            if (_compareIdentity)
-            {
-                if (!identity[..identityLength].SequenceEqual(requirement.ProjectionIdentity))
-                    return new AdmissionDecision(AdmissionReason.DebugHashMismatch, requirement.IdBytes);
-            }
-            else if (!version[..versionLength].SequenceEqual(requirement.VersionBytes))
-                return new AdmissionDecision(AdmissionReason.ReleaseVersionMismatch, requirement.IdBytes);
-        }
-        return new AdmissionDecision(AdmissionReason.Accepted, default);
-    }
-
-    // Record-level validity is re-checked so malformed input never reports a missing mod.
-    private static bool IsWellFormed(ReadOnlySpan<byte> records, int recordCount)
-    {
-        if (recordCount is < 0 or > AdmissionCodec.MaxRecords) return false;
-        int seen = 0;
-        ReadOnlySpan<byte> remaining = records;
-        while (!remaining.IsEmpty)
-            if (seen++ == recordCount || !AdmissionCodec.TryReadRecord(ref remaining, out _, out _, out _)) return false;
-        return seen == recordCount;
-    }
-
-    private static bool TryFind(ReadOnlySpan<byte> records, ReadOnlySpan<byte> modId, Span<byte> version,
-        out int versionLength, Span<byte> projectionIdentity, out int identityLength)
-    {
-        versionLength = 0;
-        identityLength = 0;
-        ReadOnlySpan<byte> remaining = records;
-        while (AdmissionCodec.TryReadRecord(ref remaining, out var recordId, out var recordVersion, out var recordIdentity))
-        {
-            if (!recordId.SequenceEqual(modId)) continue;
-            if (recordVersion.Length > version.Length || recordIdentity.Length > projectionIdentity.Length) return false;
-            recordVersion.CopyTo(version);
-            recordIdentity.CopyTo(projectionIdentity);
-            versionLength = recordVersion.Length;
-            identityLength = recordIdentity.Length;
-            return true;
-        }
-        return false;
+        int mismatch = matches.IndexOf((byte)2);
+        return mismatch >= 0
+            ? new AdmissionDecision(_compareIdentity ? AdmissionReason.DebugHashMismatch : AdmissionReason.ReleaseVersionMismatch,
+                required[mismatch].IdBytes)
+            : new AdmissionDecision(AdmissionReason.Accepted, default);
     }
 }
