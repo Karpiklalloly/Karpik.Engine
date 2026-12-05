@@ -294,7 +294,9 @@ public sealed partial class ContentReloadHostTests
             using var build = tree.Build(1);
             string entry = Entry(tree);
             Directory.CreateDirectory(Path.GetDirectoryName(entry)!);
-            File.WriteAllText(Path.Combine(tree.ModDirectory("state"), "mod_info.json"), """{"id":"state"}""");
+            Directory.CreateDirectory(Path.Combine(tree.ModDirectory("state"), "Client"));
+            File.WriteAllText(Path.Combine(tree.ModDirectory("state"), "mod_info.json"),
+                """{"id":"state","requiredForClient":true}""");
             File.WriteAllText(entry, systemCount == 1 ? Initial :
                 Initial.Replace("return {", "local mod = {", StringComparison.Ordinal) + "\n" + $$"""
                 for n = 2, {{systemCount}} do

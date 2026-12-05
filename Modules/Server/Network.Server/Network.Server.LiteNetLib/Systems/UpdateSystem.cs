@@ -1,4 +1,4 @@
-﻿using Karpik.Engine.Core;
+using Karpik.Engine.Core;
 using Karpik.Engine.Shared.Network.Core;
 using Microsoft.Extensions.Logging;
 
@@ -7,13 +7,34 @@ namespace Network.Server.LiteNetLib.Systems;
 public class InitNetworkClientSystem(
     INetworkManager manager,
     INetworkProtocolSchema protocolSchema,
-    NetworkConfig config) : ISystemInit
+    NetworkConfig config,
+    NetworkAdmissionState? admissionState = null) : ISystemInit
 {
     public void Init()
     {
-        manager.ConfigureProtocolSchema(protocolSchema.ProtocolSchemaHash);
+        long protocolSchemaHash = protocolSchema.ProtocolSchemaHash;
+        manager.ConfigureProtocolSchema(protocolSchemaHash);
+        ConfigureAdmission();
         manager.Start(config.Port);
     }
+
+    private void ConfigureAdmission()
+    {
+        if (manager is INetworkAdmission admission)
+        {
+            var state = admissionState ?? new NetworkAdmissionState();
+            bool prepared = state.HasServerPolicy;
+            if (!prepared) state.PublishEmptyServer();
+            if (admission.TryConfigureAdmission(state, isServer: true, config.AdmissionTimeout)) return;
+            if (prepared)
+                throw new InvalidOperationException(
+                    "The network transport rejected the admission configuration. Refusing to bind the port.");
+        }
+        if (admissionState?.HasRequiredClientMods == true)
+            throw new InvalidOperationException(
+                "The active ModSet requires client mods, but the network transport does not support admission. Refusing to bind the port.");
+    }
+
 }
 
 public class UpdateNetworkClientSystem(INetworkManager manager) : ISystemBegin
@@ -67,4 +88,3 @@ public class DestroyNetworkClientSystem : ISystemDestroy
         _manager.Stop();
     }
 }
-

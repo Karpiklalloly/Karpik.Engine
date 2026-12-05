@@ -57,6 +57,24 @@ internal static class LuaSourceCapture
             first.Text.ToFrozenDictionary(first.Text.Comparer), first.Bytes);
     }
 
+    /// <summary>Optional verified observation of the client projection slices (<c>Shared/</c> and <c>Client/</c>).</summary>
+    /// <remarks>Opt-in only: the default capture path never reads <c>Client/</c> on the server and keeps its strictness.
+    /// Both slices must exist; unreadable or disappearing input throws <see cref="InvalidDataException"/>.</remarks>
+    internal static (string Shared, string Client, int Files, int Bytes) CaptureClientProjection(string directory,
+        int remainingFiles, int remainingBytes, CancellationToken cancellation)
+    {
+        if (!IsSupported) throw new PlatformNotSupportedException("Verified Lua source capture requires Linux or Windows.");
+        string root = ResolveRoot(directory);
+        string side = SideDirectory(ExecutionSide.Client);
+        var first = Read(root, side, keepText: false, Math.Min(MaximumPackageFiles, remainingFiles),
+            Math.Min(MaximumPackageBytes, remainingBytes), cancellation, requireSlices: true);
+        if (!PhysicalPathComparer.Equals(root, ResolveRoot(directory))) throw Changed(directory);
+        var second = Read(root, side, keepText: false, first.Files.Count, first.Bytes, cancellation, requireSlices: true);
+        if (!PhysicalPathComparer.Equals(root, ResolveRoot(directory)) ||
+            first.Files.Count != second.Files.Count || !first.Files.SequenceEqual(second.Files)) throw Changed(directory);
+        return (Identity(first.Files, "Shared/"), Identity(first.Files, side + "/"), first.Files.Count, first.Bytes);
+    }
+
     internal static ImmutableArray<string> ObserveEntryPoints(string root, ExecutionSide side)
     {
         var observed = ImmutableArray.CreateBuilder<string>(2);
@@ -85,7 +103,7 @@ internal static class LuaSourceCapture
     }
 
     private static Observation Read(string root, string side, bool keepText, int maximumFiles, int maximumBytes,
-        CancellationToken cancellation)
+        CancellationToken cancellation, bool requireSlices = false)
     {
         var comparer = PhysicalPathComparer;
         // Keep observations and identities ordinal; only lookup folds Windows paths.
@@ -104,8 +122,8 @@ internal static class LuaSourceCapture
                 if (comparer.Equals(name, "Shared") || comparer.Equals(name, side)) RequireUniquePath(name);
             }
         }
-        ReadDirectory("Shared");
-        ReadDirectory(side);
+        ReadDirectory("Shared", required: requireSlices);
+        ReadDirectory(side, required: requireSlices);
         return new(files, text, bytes);
 
         void RequireUniquePath(string relative)
@@ -115,12 +133,13 @@ internal static class LuaSourceCapture
             throw new InvalidDataException($"Ambiguous Windows Lua source paths '{previous}' and '{relative}' in '{root}'.");
         }
 
-        void ReadDirectory(string relativeDirectory)
+        void ReadDirectory(string relativeDirectory, bool required = false)
         {
             cancellation.ThrowIfCancellationRequested();
             string directory = Path.Combine(root, relativeDirectory);
             if (!ContentCaptureFiles.DirectoryExists(directory))
             {
+                if (required) throw new InvalidDataException($"Required Lua projection slice '{relativeDirectory}/' is missing in '{root}'.");
                 if (foldedPaths?.Contains(relativeDirectory) == true) throw NativePathMismatch(directory);
                 return;
             }
