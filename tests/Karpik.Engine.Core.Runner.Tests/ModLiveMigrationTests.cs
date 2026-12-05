@@ -368,7 +368,9 @@ public sealed class ModLiveMigrationTests
         internal async Task LoadAsync(string initial = Initial, bool sideEntry = false)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(EntryPath)!);
-            File.WriteAllText(Path.Combine(_root, "Mods", "probe", "mod_info.json"), """{"id":"probe"}""");
+            Directory.CreateDirectory(Path.Combine(_root, "Mods", "probe", "Client"));
+            File.WriteAllText(Path.Combine(_root, "Mods", "probe", "mod_info.json"),
+                """{"id":"probe","requiredForClient":true}""");
             if (sideEntry) WriteScript("Server", "main.lua", initial);
             else Replace(initial);
             var startup = new LuaModSetPreparation(_registry, _application);

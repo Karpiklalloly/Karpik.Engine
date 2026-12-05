@@ -49,10 +49,24 @@ public sealed class ModLuaWireProjectionTests
     }
 
     [LuaCaptureFact]
-    public async Task Prepared_Lua_projection_has_a_distinct_claim_and_abort_keeps_the_accepted_projection()
+    public async Task Wire_projection_without_required_for_client_fails_preparation_with_mod_and_component_ids()
     {
         using var f = new Fixture();
         f.Write("provider", Source);
+        await f.LoadCompositionAsync();
+
+        var error = Assert.Throws<InvalidDataException>(() => f.Start());
+
+        Assert.Contains("provider", error.Message);
+        Assert.Contains(Pool, error.Message);
+        Assert.Null(f.Preparation.AcceptedComposition);
+    }
+
+    [LuaCaptureFact]
+    public async Task Prepared_Lua_projection_has_a_distinct_claim_and_abort_keeps_the_accepted_projection()
+    {
+        using var f = new Fixture();
+        f.Write("provider", Source, manifest: """{"id":"provider","requiredForClient":true}""");
         f.Write("other", "return {}", disabled: true);
         await f.LoadCompositionAsync();
         f.Start();
@@ -96,7 +110,7 @@ public sealed class ModLuaWireProjectionTests
     public async Task Real_lua_projection_round_trips_declared_values_preserving_private_fields()
     {
         using var f = new Fixture();
-        f.Write("provider", Source);
+        f.Write("provider", Source, manifest: """{"id":"provider","requiredForClient":true}""");
         await f.LoadCompositionAsync();
         f.Start();
         var projection = Assert.IsAssignableFrom<IRevisionReplicaProjection>(f.Preparation.AcceptedWireProjection);
@@ -142,7 +156,7 @@ public sealed class ModLuaWireProjectionTests
         using var f = new Fixture();
         f.Write("modifier", "return {}", disabled: true);
         f.Write("provider", Source.Replace("{'Value', 'Large'}", "(has_dependency('modifier') and {'Value'} or {'Value', 'Large'})"),
-            manifest: """{"id":"provider","dependencies":{"shared":[{"id":"modifier","optional":true}]}}""");
+            manifest: """{"id":"provider","requiredForClient":true,"dependencies":{"shared":[{"id":"modifier","optional":true}]}}""");
         await f.LoadCompositionAsync();
         f.Start();
         var accepted = f.Preparation.AcceptedWireProjection;
@@ -198,6 +212,7 @@ public sealed class ModLuaWireProjectionTests
         {
             string mod = Path.Combine(_root, "Mods", id);
             Directory.CreateDirectory(Path.Combine(mod, "Shared"));
+            Directory.CreateDirectory(Path.Combine(mod, "Client"));
             File.WriteAllText(Path.Combine(mod, "mod_info.json"), manifest ?? $$"""{"id":"{{id}}"}""");
             File.WriteAllText(Path.Combine(mod, "Shared", "main.lua"), source);
             if (disabled) File.WriteAllText(Path.Combine(_root, "mods.json"), $$"""{"disabled":["{{id}}"]}""");

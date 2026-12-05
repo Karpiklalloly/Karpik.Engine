@@ -1,4 +1,4 @@
-﻿using Karpik.Engine.Core;
+using Karpik.Engine.Core;
 using Karpik.Engine.Shared.Network.Core;
 using Microsoft.Extensions.Logging;
 
@@ -7,13 +7,26 @@ namespace Karpik.Engine.Client.Network.LiteNetLib.Systems;
 public class InitNetworkClientSystem(
     INetworkManager manager,
     INetworkProtocolSchema protocolSchema,
-    NetworkConfig config) : ISystemInit
+    NetworkConfig config,
+    NetworkAdmissionState? admissionState = null) : ISystemInit
 {
     public void Init()
     {
-        manager.ConfigureProtocolSchema(protocolSchema.ProtocolSchemaHash);
+        long protocolSchemaHash = protocolSchema.ProtocolSchemaHash;
+        manager.ConfigureProtocolSchema(protocolSchemaHash);
+        ConfigureAdmission();
         manager.Start(0);
         manager.Connect(config.Address, config.Port, config.Key);
+    }
+
+    /// <summary>Opts in before Start/Connect when preparation published a client request; otherwise stays legacy.</summary>
+    private void ConfigureAdmission()
+    {
+        if (manager is not INetworkAdmission admission || admissionState is null) return;
+        if (!admissionState.HasClientRequest) return;
+        if (!admission.TryConfigureAdmission(admissionState, isServer: false, config.AdmissionTimeout))
+            throw new InvalidOperationException(
+                "The network transport rejected the admission configuration; connecting is refused.");
     }
 }
 

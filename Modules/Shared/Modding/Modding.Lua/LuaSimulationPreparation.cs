@@ -29,7 +29,8 @@ public sealed class LuaSimulationPreparation(
     ScriptSystemOptions options,
     ILogger<IScriptLoader> logger,
     MainThreadScheduler? mainThreadScheduler = null,
-    IModContentParticipant? contentPreparation = null) : ISimulationPreparation, ISimulationLiveModParticipant, IDisposable
+    IModContentParticipant? contentPreparation = null,
+    NetworkAdmissionState? admissionState = null) : ISimulationPreparation, ISimulationLiveModParticipant, IDisposable
 #if DEBUG
     , ISimulationSchemaReloadParticipant
 #endif
@@ -37,6 +38,7 @@ public sealed class LuaSimulationPreparation(
     private readonly IModsLifecycleManager _lifecycle = lifecycle;
     private readonly ComponentQueryPreparer _queryPreparer = queryPreparer;
     private readonly ILogger<IScriptLoader> _logger = logger;
+    private readonly NetworkAdmissionState? _admissionState = admissionState;
     private ExecutionSide _side;
     private Revision? _current;
     private Candidate? _pending;
@@ -86,7 +88,9 @@ public sealed class LuaSimulationPreparation(
             }
             var wire = PrepareWire(vms, catalog: null);
             wire?.Domain.ActivateRevision();
-            _current = new Revision(vms, startup, wire);
+            var admission = BuildAdmission(startup, vms, wire, cancellationToken);
+            PublishAdmission(admission);
+            _current = new Revision(vms, startup, wire, admission);
             for (int i = 0; i < _current.Systems.Length; i++)
                 systems.AddInstance(_current.Systems[i], _current.Descriptors[i]);
             return true;
@@ -359,7 +363,8 @@ public sealed class LuaSimulationPreparation(
                 }
                 var composition = target ?? basis.Composition?.WithScriptDefinitions(pending.Select(static owner => owner.ModDefinition).ToArray());
                 wire = PrepareWire(next, catalog);
-                return _pending = new Candidate(this, new Revision(next, composition, wire), catalog, created, retiring, basis.Wire,
+                var admission = BuildAdmission(composition, next, wire, cancellationToken);
+                return _pending = new Candidate(this, new Revision(next, composition, wire, admission), catalog, created, retiring, basis.Wire,
                     legacy: target is null && !schemaReload, proveSchema: target is not null || checkCapture is not null);
             });
         }
@@ -427,6 +432,18 @@ public sealed class LuaSimulationPreparation(
         var domain = catalog is null ? _queryPreparer.CreateRevision() : catalog.CreateSequentialRevision();
         try { return new WireProjection(domain, declarations); }
         catch { domain.Dispose(); throw; }
+    }
+
+    /// <summary>Stages the admission input for a revision; the policy is cold path and runs before activation.</summary>
+    private LuaAdmissionInput? BuildAdmission(ModStartupDependencies? composition, Vm[] vms, WireProjection? wire,
+        CancellationToken cancellationToken) => LuaModAdmissionPolicy.Build(_side, composition,
+        Array.ConvertAll(vms, static vm => vm.Container), wire, LuaModAdmissionPolicy.CompareProjectionIdentity,
+        cancellationToken);
+
+    private void PublishAdmission(LuaAdmissionInput? admission)
+    {
+        if (admission is null || _admissionState is null) return;
+        admission.Publish(_admissionState);
     }
 
     private void Bind(Vm vm, ComponentQueryPreparer.StagedCatalog? catalog)
@@ -553,6 +570,8 @@ public sealed class LuaSimulationPreparation(
                 owner._lifecycle.ReplaceForReload(revision.Containers);
                 _catalog!.Publish();
                 revision.Wire?.Domain.ActivateRevision();
+                // An aborted candidate never reaches this point, so it never publishes an admission snapshot.
+                owner.PublishAdmission(revision.Admission);
                 owner._current = revision;
                 _active = true;
             }
@@ -743,10 +762,12 @@ public sealed class LuaSimulationPreparation(
         internal EcsUpdateSystemDescriptor[] Descriptors = [];
     }
 
-    private sealed class Revision(Vm[] vms, ModStartupDependencies? composition, WireProjection? wire)
+    private sealed class Revision(Vm[] vms, ModStartupDependencies? composition, WireProjection? wire,
+        LuaAdmissionInput? admission)
     {
         internal readonly ModStartupDependencies? Composition = composition;
         internal readonly WireProjection? Wire = wire;
+        internal readonly LuaAdmissionInput? Admission = admission;
         internal readonly Vm[] Vms = vms;
         internal readonly ModContainer[] Containers = Array.ConvertAll(vms, static vm => vm.Container);
         internal readonly ISystemUpdate[] Systems = vms.SelectMany(static vm => vm.Systems).ToArray();

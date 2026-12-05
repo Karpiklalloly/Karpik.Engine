@@ -430,6 +430,9 @@ kilo.json
 # Graphify generated index output
 graphify-out/
 
+# Development pipeline per-task artifacts (local history, not committed)
+.agents/workflow/
+
 # Understand Anything generated graph and local analysis state
 .ua/
 .understand-anything/

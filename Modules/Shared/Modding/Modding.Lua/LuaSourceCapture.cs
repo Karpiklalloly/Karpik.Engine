@@ -57,6 +57,30 @@ internal static class LuaSourceCapture
             first.Text.ToFrozenDictionary(first.Text.Comparer), first.Bytes);
     }
 
+    /// <summary>Optional verified observation of the client projection slices (<c>Shared/</c> and <c>Client/</c>).</summary>
+    /// <remarks>Opt-in only: the default capture path never reads <c>Client/</c> on the server and keeps its strictness.
+    /// Both slices must exist; unreadable or disappearing input throws <see cref="InvalidDataException"/>.</remarks>
+    internal static (string Shared, string Client) CaptureClientProjection(string directory, CancellationToken cancellation = default)
+    {
+        if (!IsSupported) throw new PlatformNotSupportedException("Verified Lua source capture requires Linux or Windows.");
+        string root = ResolveRoot(directory);
+        RequireSlice(root, "Shared");
+        RequireSlice(root, SideDirectory(ExecutionSide.Client));
+        var first = Read(root, SideDirectory(ExecutionSide.Client), keepText: false, MaximumPackageFiles, MaximumPackageBytes,
+            cancellation);
+        if (!PhysicalPathComparer.Equals(root, ResolveRoot(directory))) throw Changed(directory);
+        var second = Read(root, SideDirectory(ExecutionSide.Client), keepText: false, first.Files.Count, first.Bytes, cancellation);
+        if (!PhysicalPathComparer.Equals(root, ResolveRoot(directory)) ||
+            first.Files.Count != second.Files.Count || !first.Files.SequenceEqual(second.Files)) throw Changed(directory);
+        return (Identity(first.Files, "Shared/"), Identity(first.Files, SideDirectory(ExecutionSide.Client) + "/"));
+    }
+
+    private static void RequireSlice(string root, string name)
+    {
+        if (!ContentCaptureFiles.DirectoryExists(Path.Combine(root, name)))
+            throw new InvalidDataException($"Required Lua projection slice '{name}/' is missing in '{root}'.");
+    }
+
     internal static ImmutableArray<string> ObserveEntryPoints(string root, ExecutionSide side)
     {
         var observed = ImmutableArray.CreateBuilder<string>(2);

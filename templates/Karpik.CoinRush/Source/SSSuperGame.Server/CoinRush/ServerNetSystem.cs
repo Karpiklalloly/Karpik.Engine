@@ -24,12 +24,17 @@ public sealed class ServerNetSystem(
     ILogger<ServerNetSystem> log)
     : ISystemInit, ISystemFixedUpdate, ISystemDestroy
 {
+    /// <summary>The admission companion of the transport, when it exposes the optional interface.</summary>
+    private readonly INetworkAdmission? _admission = net as INetworkAdmission;
+
     /// <summary>Resets peer bindings and subscribes to transport events.</summary>
     public void Init()
     {
         EnsureConfigDefaults();
         ResetTransportBindings();
-        net.PeerConnectedEvent += OnPeerConnected;
+        // Only an admitted peer may own a slot and receive the initial state; a legacy transport admits on connect.
+        if (_admission is { AdmissionArmed: true } armed) armed.PeerAdmittedEvent += OnPeerAdmitted;
+        else net.PeerConnectedEvent += OnPeerAdmitted;
         net.PeerDisconnectedEvent += OnPeerDisconnected;
         net.NetworkReceiveEvent += OnReceive;
         net.ConnectionRequestEvent += OnConnectionRequest;
@@ -39,7 +44,8 @@ public sealed class ServerNetSystem(
     /// <summary>Unsubscribes from transport events during shutdown.</summary>
     public void Destroy()
     {
-        net.PeerConnectedEvent -= OnPeerConnected;
+        if (_admission is { AdmissionArmed: true } armed) armed.PeerAdmittedEvent -= OnPeerAdmitted;
+        else net.PeerConnectedEvent -= OnPeerAdmitted;
         net.PeerDisconnectedEvent -= OnPeerDisconnected;
         net.NetworkReceiveEvent -= OnReceive;
         net.ConnectionRequestEvent -= OnConnectionRequest;
@@ -96,9 +102,9 @@ public sealed class ServerNetSystem(
         }
     }
 
-    /// <summary>Assigns a connected peer to a player slot and schedules full-state delivery.</summary>
-    /// <param name="peer">The connected peer.</param>
-    private void OnPeerConnected(IPeer peer)
+    /// <summary>Assigns an admitted peer to a player slot and schedules full-state delivery.</summary>
+    /// <param name="peer">The admitted peer, or the connected peer of a transport without admission support.</param>
+    private void OnPeerAdmitted(IPeer peer)
     {
         try
         {
@@ -113,7 +119,7 @@ public sealed class ServerNetSystem(
         }
         catch (Exception ex)
         {
-            log.LogWarning(ex, "PeerConnected handling failed.");
+            log.LogWarning(ex, "PeerAdmitted handling failed.");
         }
     }
 

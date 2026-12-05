@@ -448,6 +448,8 @@ public class ModsRegistry : IModsRegistry
         {
             if (document.GetValue("contentOnly", StringComparison.OrdinalIgnoreCase) is { Type: not JTokenType.Boolean })
                 throw new InvalidDataException("contentOnly must be a JSON boolean.");
+            if (document.GetValue("requiredForClient", StringComparison.OrdinalIgnoreCase) is { Type: not JTokenType.Boolean })
+                throw new InvalidDataException("requiredForClient must be a JSON boolean.");
             result = document.ToObject<ModMetaData>(serializer);
             if (string.IsNullOrWhiteSpace(result.Id))
                 throw new InvalidDataException("Invalid mod Id.");
